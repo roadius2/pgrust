@@ -9,7 +9,8 @@
 //! kernels convert in blocks through `halves_to_floats` (NEON `fcvtl` on
 //! little-endian AArch64, F16C `vcvtph2ps` on x86-64 CPUs that have it, a
 //! vectorizable branch-free routine elsewhere), and every route is
-//! bit-identical (the exhaustive test here, and the parity crate against C). The kernels port the `*Default` loops (halfutils.c:29-207).
+//! bit-identical (the exhaustive test here, and the parity crate against C).
+//! The kernels port the `*Default` loops (halfutils.c:29-207).
 //! Upstream compiles with -fassociative-math -ffp-contract=fast (Makefile:38)
 //! on every target, so the C extension's summation order and fusion are
 //! compiler-chosen, not only under the x86 F16C dispatch. These loops keep C
