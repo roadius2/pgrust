@@ -7,9 +7,9 @@
 //! bits as the F16C and _Float16 paths; crate pgvector_f16_parity checks
 //! every input. `half_to_float4` stays the per-element software port; the
 //! kernels convert in blocks through `halves_to_floats` (NEON `fcvtl` on
-//! little-endian AArch64, a vectorizable branch-free routine elsewhere), and
-//! every route is bit-identical (the exhaustive test here, and the parity
-//! crate against C). The kernels port the `*Default` loops (halfutils.c:29-207).
+//! little-endian AArch64, F16C `vcvtph2ps` on x86-64 CPUs that have it, a
+//! vectorizable branch-free routine elsewhere), and every route is
+//! bit-identical (the exhaustive test here, and the parity crate against C). The kernels port the `*Default` loops (halfutils.c:29-207).
 //! Upstream compiles with -fassociative-math -ffp-contract=fast (Makefile:38)
 //! on every target, so the C extension's summation order and fusion are
 //! compiler-chosen, not only under the x86 F16C dispatch. These loops keep C
@@ -139,8 +139,84 @@ pub fn halves_to_floats(src: &[u8], dst: &mut [f32]) {
         }
         portable_block(s.remainder(), d.into_remainder());
     }
-    #[cfg(not(all(target_arch = "aarch64", target_endian = "little", target_feature = "neon")))]
+    #[cfg(target_arch = "x86_64")]
+    {
+        if f16c::detected() {
+            // SAFETY: detected() found AVX and F16C on this CPU.
+            unsafe { f16c::halves_to_floats(src, dst) }
+        } else {
+            portable_block(src, dst);
+        }
+    }
+    #[cfg(not(any(
+        all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"),
+        target_arch = "x86_64"
+    )))]
     portable_block(src, dst);
+}
+
+// The x86-64 route: F16C's `vcvtph2ps`, chosen at run time as C pgvector's
+// HalfvecInit chooses its F16C kernels (halfutils.c:279-298, by CPUID). Like
+// NEON's `fcvtl` it widens exactly and quiets a signalling NaN keeping its
+// payload, as half_to_float4 does, so it gives the same bits for every half
+// (MXCSR's DAZ does not apply to half inputs, and Rust never sets it).
+#[cfg(target_arch = "x86_64")]
+mod f16c {
+    use super::portable_block;
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+
+    const UNKNOWN: u8 = 0;
+    const ABSENT: u8 = 1;
+    const PRESENT: u8 = 2;
+
+    // The CPU's answer, read once. A race only repeats the same detection,
+    // so relaxed ordering suffices and no once-guard is needed.
+    static STATE: AtomicU8 = AtomicU8::new(UNKNOWN);
+
+    /// Whether this CPU has AVX and F16C. One relaxed load after the first
+    /// call; true without a load when the build targets them already.
+    #[inline]
+    pub(super) fn detected() -> bool {
+        if cfg!(all(target_feature = "avx", target_feature = "f16c")) {
+            return true;
+        }
+        match STATE.load(Relaxed) {
+            PRESENT => true,
+            ABSENT => false,
+            _ => detect(),
+        }
+    }
+
+    #[cold]
+    fn detect() -> bool {
+        let yes = std::arch::is_x86_feature_detected!("avx")
+            && std::arch::is_x86_feature_detected!("f16c");
+        STATE.store(if yes { PRESENT } else { ABSENT }, Relaxed);
+        yes
+    }
+
+    /// `halves_to_floats` eight halves per instruction, the tail of fewer than
+    /// eight through the portable routine. `src` holds exactly `2 * dst.len()`
+    /// bytes.
+    ///
+    /// # Safety
+    /// The CPU must have AVX and F16C (`detected()`).
+    #[target_feature(enable = "avx,f16c")]
+    pub(super) unsafe fn halves_to_floats(src: &[u8], dst: &mut [f32]) {
+        use std::arch::x86_64::*;
+        let mut s = src.chunks_exact(16);
+        let mut d = dst.chunks_exact_mut(8);
+        for (sc, dc) in (&mut s).zip(&mut d) {
+            // SAFETY: the caller guarantees AVX and F16C; `sc` is 16 readable
+            // bytes and `dc` eight writable f32s, and both the load and the
+            // store take unaligned pointers.
+            unsafe {
+                let h = _mm_loadu_si128(sc.as_ptr().cast::<__m128i>());
+                _mm256_storeu_ps(dc.as_mut_ptr(), _mm256_cvtph_ps(h));
+            }
+        }
+        portable_block(s.remainder(), d.into_remainder());
+    }
 }
 
 // Float4ToHalfUnchecked (halfutils.h:146-239), software path.
@@ -295,7 +371,8 @@ mod tests {
 
     // Every half through both lane routes: the portable routine on its own, and
     // the block conversion at every position of a 37-wide block, so on AArch64
-    // each half crosses the NEON lanes 0..31 and the portable tail 32..36.
+    // each half crosses the NEON lanes 0..31 and the portable tail 32..36 (on
+    // x86-64 with F16C, its lanes and the same tail).
     #[test]
     fn block_conversion_matches_per_element_for_every_half() {
         const W: usize = 37;
@@ -333,6 +410,19 @@ mod tests {
             assert_eq!(even[i].to_bits(), half_to_float4(halves[i]).to_bits());
             assert_eq!(odd[i].to_bits(), even[i].to_bits());
         }
+    }
+
+    // On x86-64 the route follows the CPU: detection agrees with std's, before
+    // and after the answer is cached. Where it is true, the exhaustive test
+    // above ran through F16C.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn f16c_route_follows_the_cpu() {
+        let cpu = std::arch::is_x86_feature_detected!("avx")
+            && std::arch::is_x86_feature_detected!("f16c");
+        assert_eq!(f16c::detected(), cpu);
+        assert_eq!(f16c::detected(), cpu);
+        eprintln!("halves_to_floats takes the F16C route: {cpu}");
     }
 
     // Nothing to convert, and a source exactly as long as the destination needs.
