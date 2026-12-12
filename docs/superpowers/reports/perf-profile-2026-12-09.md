@@ -151,3 +151,45 @@ Created or changed, all on borg2, nothing else on the cluster:
 - **`pgrust-db-c`:** installed `postgresql-18-dbgsym` 18.6-1.pgdg24.04+2 and `postgresql-18-pgvector-dbgsym` 0.8.7-1.pgdg24.04+1 (debug files only, under `/usr/lib/debug`; **left installed** for later profiling: `apt-get purge postgresql-18-dbgsym postgresql-18-pgvector-dbgsym` removes them); `libc6-dbg` was installed and purged again. The `bench` database was dropped and reloaded the same way (indexes `items_h_v_idx` HNSW and `items_v_idx` IVFFlat; pgbench tables). Container stopped with `borg.sh stop`.
 - **`pgrust-client`:** `/root/search_fixed.pgbench` (the literal test's script). Still running, as before.
 - **Host:** `~/bench/perf/` (2.4 GB: the scripts, `perf.data` and reports per side, `symtabs/`, a clone of Brendan Gregg's FlameGraph scripts); perf's build-id cache `/root/.debug` (495 MB, including the profiling `postgres` binary that the pgrust `perf.data` files need). Transient units `perf-pgc`, `perf-pgrust`, `perf-stat`, `perf-lit` ran and are gone (`--collect`). No container was created or deleted.
+
+## Fixes 1 and 2, measured (2026-12-12)
+
+Fixes 1 and 2 landed on branch `perf/hnsw-nblocks-f16c`: `d9a0c3f83f` (HNSW reads the index's block count once per `ElementPool`, a pool being one search or resumed batch, one insert or one vacuum repair, and re-reads it once before calling a block out of range) and `89c3d33c12` (`halves_to_floats` converts with F16C `vcvtph2ps` on x86-64 CPUs that have AVX and F16C, detected once at run time). Both were measured on borg2 against the phase-1 release binary, with the same setup as above and without `perf`.
+
+- **Binaries:** base = `/opt/pgrust/postgres`, the phase-1 release build of `a9c5743a3c`, which has the same `crates/` as this branch's parent. fix = `89c3d33c12`, built in `pgrust-db-rust` with `cargo build --profile release --locked -p main_main -p initdb` (374 s, `limits.cpu` raised to 0-15 for the build only). It was installed at `/opt/pgrust-fix` and served through a drop-in that changed only the binary's path in `pgrust.service`'s `ExecStart`. Each switch restarted the service and checked the postmaster's executable (`version-{base,fix}.txt`: builds `a9c5743` and `89c3d33`). The fix binary holds one `vcvtph2ps` and the base binary none (`objdump -d`).
+- **Data:** the `bench` database as the profile left it (glove `items`/`items_h`, with HNSW indexes `items_v_idx` and `items_h_v_idx`). `EXPLAIN` shows each index in every plan (`explain-*.txt`).
+- **Searches:** the profile's step exactly: the phase-1 `search.pgbench` transaction, 8 clients, `hnsw.ef_search = 100`, 60 s, after an unmeasured 20 s warm-up and `settle`. CPU is the container cgroup's `usage_usec` across the step, and CPU per transaction = CPU ÷ (tps × wall s), as above. Two rounds, each ran base and then fix, `vector` and then `halfvec`.
+- **Build:** one serial `CREATE INDEX ... USING hnsw (v halfvec_cosine_ops) WITH (m = 16, ef_construction = 64)` on `items_h` per binary, as `items_h_v_serial_idx` beside the existing index, with `max_parallel_maintenance_workers = 0` and `maintenance_work_mem = '8GB'`, then dropped.
+- **C:** the reference is this report's C run (`tables.md`, `pg-c/steps.tsv`, `pg-c/*.out`). That run was under `perf`, which cost 3–4% of CPU (Method). C was not rerun.
+- **Evidence:** `~/.cache/pgrust/perf-2026-12/fixes/` on the Mac holds `steps.tsv`, each step's `.cmd` and `.out`, `run.log`, the `EXPLAIN`s, both `BUILD-*.txt`, the script `measure.sh`, and the x86-64 test run (`x86-gates.sh`, `x86-gates.journal`). The copies on borg2 were removed.
+
+**HNSW search, 8 clients, `ef_search` 100** (each cell: round 1 / round 2, then the mean):
+
+| type | binary | tps | CPU ms per transaction | CPU ÷ C's | tps ÷ C's |
+|---|---|---|---|---|---|
+| `vector` | base | 1,760.8 / 1,770.8 → 1,765.8 | 3.325 / 3.308 → 3.317 | 1.30× | 0.79× |
+| `vector` | fix | 2,014.8 / 2,022.7 → 2,018.8 | 2.898 / 2.900 → 2.899 | 1.14× | 0.90× |
+| `vector` | C (this report) | 2,231.6 | 2.551 | – | – |
+| `halfvec` | base | 1,528.6 / 1,533.8 → 1,531.2 | 3.824 / 3.812 → 3.818 | 1.61× | 0.63× |
+| `halfvec` | fix | 2,006.9 / 2,006.1 → 2,006.5 | 2.899 / 2.925 → 2.912 | 1.23× | 0.83× |
+| `halfvec` | C (this report) | 2,413.0 | 2.373 | – | – |
+
+**Serial HNSW `halfvec` build** (`items_h`, 1,183,514 rows):
+
+| binary | `\timing`, s | container CPU, s | time ÷ C's | CPU ÷ C's |
+|---|---|---|---|---|
+| base | 1,158.3 | 1,167.3 | 2.60× | 2.63× |
+| fix | 800.9 | 808.8 | 1.80× | 1.82× |
+| C (this report) | 444.8 | 444.0 | – | – |
+
+- **Fix 1 on `vector`:** −0.418 ms CPU per transaction (−12.6%) and +14.3% throughput. Fix 2 doesn't touch `vector`, so this is fix 1 alone. The profile predicted −0.48 ms and 1.34× → about 1.15×; measured it is 1.30× → 1.14×. The base binary was itself below the profile's 1.34×, because the profile's pgrust ran a `profiling` build under `perf`.
+- **Both fixes on `halfvec`:** −0.906 ms per transaction (−23.7%) and +31.0% throughput, from 1.61× to 1.23× C's CPU. One binary carries both fixes, so the split is inferred, not measured: taking fix 1's −0.42 ms from `vector`, which reads the same pages, fix 2 accounts for about −0.49 ms (predicted: about −0.5). `halfvec` now costs what `vector` costs per search on pgrust (2.91 against 2.90 ms). On C, `halfvec` is 7% cheaper than `vector`.
+- **The build is fix 2 alone.** With an 8 GB `maintenance_work_mem` the serial build's graph stays in memory, and the in-memory build doesn't read index pages through `read_index_buffer_checked`. The build took 357 s less (−30.9%), going from 2.60× to 1.80× C's time. That is below the profile's `vector` build ratio (1.93×), which was its stated target. What remains is the scalar, source-order kernel (fix 3), with the first-touch and graph-walk gaps that the Builds section describes.
+- **Noise:** the two rounds agree within 0.6% on throughput and 0.9% on CPU per transaction at every search point. The build ran once per binary; phase 1's build reps spread by up to 8.8%.
+
+**Verification** of both fixes:
+
+- **Mac (arm64):** `run-all.sh pgrust` passed 173/173 (regress 14, TAP 48, bytecmp 29, iterscan 19, diff 22, ondisk 7, recall 34). `run-all.sh ref` also passed 173/173. In the pgrust run, the on-disk reverse report's `crash_pages` row failed, as in the 2026-11-05 report; that row is reported, not gated. Unit tests: `pgvector` 54, `pgvector_hnsw` 16, `pgvector_f16_parity` 3. Lints: `lint_determinism` 13, `lint_alloc` 5, `lint_seam_installs` 1, `tls_source_census` 1. All passed.
+- **x86-64** (in `pgrust-db-rust` on borg2): `pgvector` passed 55 tests, among them `f16c_route_follows_the_cpu`, which printed `halves_to_floats takes the F16C route: true`. So the exhaustive `block_conversion_matches_per_element_for_every_half` ran through F16C and matched `half_to_float4` bit for bit on every half, signalling NaNs included. No NaN carve-out was needed, because `vcvtph2ps` quiets a signalling NaN and keeps its payload, as the software path does. `pgvector_f16_parity` passed 3 tests (through F16C on x86-64) and `pgvector_hnsw` 16. `cargo clippy --no-deps` on both crates reported nothing in the changed code.
+
+**Changes on borg2 for this section.** Added and then removed: on the host, `~/bench/perf-fix/`, `~/bench/measure.sh`, `~/bench/x86-gates.sh` and `~/bench/perf-fix.bundle`, plus the transient units `perf-fix-search` and `perf-fix-build` (`--collect`). In `pgrust-db-rust`: the clone `/root/pgrust-perf` with its `target/`, `/root/perf-fix.bundle`, `/root/x86-gates.sh`, `/opt/pgrust-fix`, the drop-in `/etc/systemd/system/pgrust.service.d/perf-fix.conf` and the transient unit `perf-fix-gates`. `limits.cpu` was raised to 0-15 during the build and set back to 0-5. `/root/pgrust` was not touched: it is still at `a9c5743a3c` with its 539 MB `target`. `pgrust.service` runs `/opt/pgrust/postgres` again (the postmaster's executable was checked), the temporary index was dropped, and the container was stopped with `borg.sh stop`. `pgrust-db-c` was not started.
