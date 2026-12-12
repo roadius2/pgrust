@@ -1,4 +1,5 @@
 use crate::layout::*;
+use core::cell::Cell;
 use bufmgr::{
     LockBuffer, MarkBufferDirty, UnlockReleaseBuffer, BUFFER_LOCK_EXCLUSIVE,
     BUFFER_LOCK_SHARE,
@@ -386,11 +387,16 @@ pub struct NeighborArray<'t> {
 pub struct ElementPool<'t> {
     pub mcx: Mcx<'t>,
     pub elems: PgVec<'t, Element<'t>>,
+    // The index's block count as read_index_buffer_checked last read it; 0
+    // until its first read. A pool serves one search (or resumed batch), one
+    // insert or one vacuum repair, all of one index, so the count is read
+    // about once per pool instead of once per page read.
+    nblocks: Cell<BlockNumber>,
 }
 
 impl<'t> ElementPool<'t> {
     pub fn new(mcx: Mcx<'t>) -> Self {
-        ElementPool { mcx, elems: droppy_vec(mcx, 16) }
+        ElementPool { mcx, elems: droppy_vec(mcx, 16), nblocks: Cell::new(0) }
     }
 
     pub fn from_block(&mut self, blkno: BlockNumber, offno: u16) -> u32 {
@@ -493,6 +499,23 @@ pub fn load_element_from_tuple(
     }
 }
 
+// Whether `blkno` lies below the index's block count. `known` is the count
+// as last read; only a block at or past it re-reads the count (`nblocks`),
+// once, before calling the block out of range: concurrent inserters extend
+// the index during a scan, so a block past a stale count can be real. HNSW
+// never truncates, so a block below a count once read is still in range.
+fn block_in_range(
+    blkno: BlockNumber,
+    known: &Cell<BlockNumber>,
+    nblocks: impl FnOnce() -> PgResult<BlockNumber>,
+) -> PgResult<bool> {
+    if blkno < known.get() {
+        return Ok(true);
+    }
+    known.set(nblocks()?);
+    Ok(blkno < known.get())
+}
+
 // Read an index block whose number came from an on-disk tuple. On-disk block
 // numbers (element blkno decoded from a neighbor TID, and the element's
 // neighbor_page) are untrusted: a crafted InvalidBlockNumber (0xFFFFFFFF)
@@ -500,9 +523,20 @@ pub fn load_element_from_tuple(
 // ReadBuffer would silently extend the relation on a read path. Any block at or
 // beyond the fork's block count is likewise corruption. Reject both with a
 // catchable index-corruption error before touching the buffer manager.
-fn read_index_buffer_checked(index: &Relation<'_>, blkno: BlockNumber) -> PgResult<Buffer> {
-    let nblocks = bufmgr::RelationGetNumberOfBlocksInFork(index, ForkNumber::MAIN_FORKNUM)?;
-    if blkno == INVALID_BLOCK || blkno >= nblocks {
+// (pgrust-only; C pgvector calls ReadBuffer unchecked.) The block count is the
+// pool's (block_in_range): reading it for every page went through smgr's
+// process-wide nblocks cache and cost 14% of an HNSW search's CPU on x86-64
+// (docs/superpowers/reports/perf-profile-2026-12-09.md).
+fn read_index_buffer_checked(
+    index: &Relation<'_>,
+    known_nblocks: &Cell<BlockNumber>,
+    blkno: BlockNumber,
+) -> PgResult<Buffer> {
+    if blkno == INVALID_BLOCK
+        || !block_in_range(blkno, known_nblocks, || {
+            bufmgr::RelationGetNumberOfBlocksInFork(index, ForkNumber::MAIN_FORKNUM)
+        })?
+    {
         return Err(PgError::error(format!(
             "hnsw index \"{}\" contains out-of-range block number {}",
             index.name(),
@@ -530,7 +564,7 @@ pub fn load_element(
         let e = pool.get(id);
         (e.blkno, e.offno)
     };
-    let buf = read_index_buffer_checked(index, blkno)?;
+    let buf = read_index_buffer_checked(index, &pool.nblocks, blkno)?;
     LockBuffer(buf, BUFFER_LOCK_SHARE)?;
     let page_bytes = buf_page_bytes(buf);
     // SAFETY: share lock held; PageRef borrows the locked page image.
@@ -586,7 +620,7 @@ pub fn load_neighbor_tids(
     lc: i32,
 ) -> PgResult<bool> {
     let e = pool.get(id);
-    let buf = read_index_buffer_checked(index, e.neighbor_page)?;
+    let buf = read_index_buffer_checked(index, &pool.nblocks, e.neighbor_page)?;
     LockBuffer(buf, BUFFER_LOCK_SHARE)?;
     let page_bytes = buf_page_bytes(buf);
     // SAFETY: share lock held.
@@ -1367,5 +1401,39 @@ mod tests {
         assert_eq!(c.remove_first(), Some((1.0, 2)));
         assert_eq!(w.remove_first(), Some((3.0, 3)));
         assert_eq!(w.first(), Some(&(2.0, 1)));
+    }
+
+    // A block past the cached count that a concurrent inserter added since it
+    // was read: the count is re-read once and the block is served.
+    #[test]
+    fn block_past_stale_count_is_in_range_after_refresh() {
+        let known = Cell::new(3);
+        assert!(block_in_range(4, &known, || Ok(5)).unwrap());
+        assert_eq!(known.get(), 5);
+        // The refreshed count serves the next read without another refresh.
+        assert!(block_in_range(4, &known, || panic!("must not re-read")).unwrap());
+    }
+
+    // A block past the real count is still out of range after the refresh.
+    #[test]
+    fn block_past_real_count_is_out_of_range() {
+        let known = Cell::new(3);
+        assert!(!block_in_range(5, &known, || Ok(5)).unwrap());
+        assert!(!block_in_range(9, &known, || Ok(5)).unwrap());
+        assert_eq!(known.get(), 5);
+    }
+
+    // A pool starts at 0, so its first read reads the count; below the
+    // cached count nothing is re-read, and a failed re-read propagates.
+    #[test]
+    fn block_count_read_lazily_and_errors_propagate() {
+        let pool_ctx = mcx::MemoryContext::new("hnsw-test");
+        let pool = ElementPool::new(pool_ctx.mcx());
+        assert_eq!(pool.nblocks.get(), 0);
+        assert!(block_in_range(0, &pool.nblocks, || Ok(1)).unwrap());
+        assert!(block_in_range(0, &pool.nblocks, || panic!("must not re-read")).unwrap());
+        let e = block_in_range(1, &pool.nblocks, || Err(PgError::error("smgr failed").into()))
+            .unwrap_err();
+        assert_eq!(e.message(), "smgr failed");
     }
 }
